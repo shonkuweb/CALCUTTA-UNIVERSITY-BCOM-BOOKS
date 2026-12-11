@@ -8,7 +8,7 @@ Object.assign(process.env, {
   DATA_DIR: data, COOKIE_SECURE: 'false',
   LIBRARY_PASSWORD: 'test-library-password-only', ADMIN_PASSWORD: 'test-admin-password-only',
 });
-const { app, close } = await createApp({ storage: null });
+const { app, close } = await createApp({ storage: null, databaseUrl: '' });
 const server = app.listen(4178, '127.0.0.1');
 function shutdown() {
   server.close(async () => {

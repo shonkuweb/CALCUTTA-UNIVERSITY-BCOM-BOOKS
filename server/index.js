@@ -1,13 +1,14 @@
 import { randomBytes, randomUUID, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { promisify } from 'node:util';
-import { mkdirSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
+import { openDatabase, postgresLoginLimits } from './database.js';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
-import { createStorage, maxPdfBytes } from './storage.js';
+import { createStorage, maxPdfBytes, pdfPartBytes } from './storage.js';
 import { starterBooks, starterChapter } from './starter.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -30,7 +31,11 @@ function field(value, limit) {
   return typeof value === 'string' && value.trim().length <= limit ? value.trim() : '';
 }
 
-export async function createApp({ storage = createStorage() } = {}) {
+export async function createApp({
+  storage = createStorage(),
+  serverless = false,
+  databaseUrl = process.env.DATABASE_URL || process.env.POSTGRES_URL,
+} = {}) {
   const { LIBRARY_PASSWORD, ADMIN_PASSWORD } = process.env;
   if (!LIBRARY_PASSWORD || !ADMIN_PASSWORD || LIBRARY_PASSWORD === ADMIN_PASSWORD ||
       [LIBRARY_PASSWORD, ADMIN_PASSWORD].some(value => value.length < 12 || Buffer.byteLength(value) > 512)) {
@@ -39,43 +44,15 @@ export async function createApp({ storage = createStorage() } = {}) {
 
   const [library, admin] = await Promise.all([configuredPassword(LIBRARY_PASSWORD), configuredPassword(ADMIN_PASSWORD)]);
   const passwords = { library, admin };
-  const secure = process.env.COOKIE_SECURE !== 'false';
+  const secure = serverless || process.env.COOKIE_SECURE !== 'false';
   const cookieOptions = { httpOnly: true, sameSite: 'strict', secure, path: '/' };
   const app = express();
   app.disable('x-powered-by');
-  if (process.env.TRUST_SINGLE_PROXY === 'true') app.set('trust proxy', 1);
+  if (serverless || process.env.TRUST_SINGLE_PROXY === 'true') app.set('trust proxy', 1);
 
   const dataDir = resolve(process.env.DATA_DIR || resolve(root, 'data'));
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(resolve(dataDir, 'library.sqlite'));
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS books (
-      id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, subject TEXT NOT NULL,
-      semester INTEGER NOT NULL CHECK (semester BETWEEN 1 AND 8), description TEXT NOT NULL,
-      color TEXT NOT NULL, created_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS chapters (
-      id TEXT PRIMARY KEY, book_id TEXT NOT NULL REFERENCES books(id), title TEXT NOT NULL,
-      object_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS chapters_by_book ON chapters(book_id, created_at);
-    CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, role TEXT NOT NULL, expires_at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS sessions_by_expiration ON sessions(expires_at);
-  `);
-
-  const bookById = db.prepare('SELECT id FROM books WHERE id = ?');
-  const chapterById = db.prepare('SELECT title, object_key FROM chapters WHERE id = ?');
-  const getSession = db.prepare('SELECT 1 FROM sessions WHERE token_hash = ? AND role = ? AND expires_at > ?');
-  const revoke = db.prepare('DELETE FROM sessions WHERE token_hash = ? AND role = ?');
-  const issue = db.prepare('INSERT INTO sessions VALUES (?, ?, ?)');
-  const prune = db.prepare('DELETE FROM sessions WHERE expires_at <= ?');
-  const insertBook = db.prepare('INSERT INTO books VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-  const insertChapter = db.prepare('INSERT INTO chapters VALUES (?, ?, ?, ?, ?)');
-  const books = db.prepare('SELECT id, title, author, subject, semester, description, color FROM books ORDER BY created_at DESC');
-  const chapters = db.prepare('SELECT id, title FROM chapters WHERE book_id = ? ORDER BY created_at, rowid');
+  const db = await openDatabase({ dataDir, serverless, connection: databaseUrl });
+  const query = db.query;
 
   function tokenFor(req, role) {
     for (const pair of (req.headers.cookie ?? '').split(';')) {
@@ -85,22 +62,33 @@ export async function createApp({ storage = createStorage() } = {}) {
     return null;
   }
 
-  function signedIn(req, role) {
+  async function signedIn(req, role) {
     const token = tokenFor(req, role);
-    return Boolean(token && getSession.get(digest(token), role, Date.now()));
+    if (!token) return false;
+    const rows = await query('SELECT 1 FROM sessions WHERE token_hash = ? AND role = ? AND expires_at > ?', digest(token), role, Date.now());
+    return rows.length > 0;
   }
 
   function requireRole(role) {
-    return (req, res, next) => {
-      if (!signedIn(req, role) && !(role === 'library' && signedIn(req, 'admin'))) {
+    return async (req, res, next) => {
+      if (!(await signedIn(req, role)) && !(role === 'library' && await signedIn(req, 'admin'))) {
         return res.status(401).json({ error: 'Unlock this area to continue.' });
       }
       next();
     };
   }
 
-  function listBooks() {
-    return books.all().map(book => ({ ...book, chapters: chapters.all(book.id) }));
+  async function listBooks() {
+    const rows = await query(`SELECT b.id, b.title, b.author, b.subject, b.semester, b.description, b.color,
+      c.id AS chapter_id, c.title AS chapter_title
+      FROM books b LEFT JOIN chapters c ON c.book_id = b.id
+      ORDER BY b.created_at DESC, b.id, c.created_at, ${db.hosted ? 'c.id' : 'c.rowid'}`);
+    const books = new Map();
+    for (const { chapter_id, chapter_title, ...book } of rows) {
+      if (!books.has(book.id)) books.set(book.id, { ...book, chapters: [] });
+      if (chapter_id) books.get(book.id).chapters.push({ id: chapter_id, title: chapter_title });
+    }
+    return [...books.values()];
   }
 
   app.use((req, res, next) => {
@@ -124,11 +112,14 @@ export async function createApp({ storage = createStorage() } = {}) {
   });
   api.use(express.json({ limit: '16kb' }));
   api.get('/health', (_req, res) => res.json({ ok: true }));
-  api.get('/session', (req, res) => res.json({ library: signedIn(req, 'library'), admin: signedIn(req, 'admin') }));
+  api.get('/session', async (req, res) => {
+    const [library, admin] = await Promise.all([signedIn(req, 'library'), signedIn(req, 'admin')]);
+    res.json({ library, admin });
+  });
 
   const loginLimit = rateLimit({
     windowMs: 15 * 60 * 1000, limit: 12, skipSuccessfulRequests: true, standardHeaders: 'draft-8',
-    legacyHeaders: false, message: { error: 'Too many attempts. Try again in 15 minutes.' },
+    legacyHeaders: false, ...(db.hosted ? { store: postgresLoginLimits(db) } : {}), message: { error: 'Too many attempts. Try again in 15 minutes.' },
   });
   function roleParam(req, res, next) {
     if (!Object.hasOwn(sessionCookie, req.params.role)) return res.status(404).json({ error: 'Unknown area.' });
@@ -148,21 +139,29 @@ export async function createApp({ storage = createStorage() } = {}) {
     const token = randomBytes(32).toString('hex');
     const now = Date.now();
     const previous = tokenFor(req, role);
-    if (previous) revoke.run(digest(previous), role);
-    prune.run(now);
-    issue.run(digest(token), role, now + sessionLifetime[role]);
+    if (previous) await query('DELETE FROM sessions WHERE token_hash = ? AND role = ?', digest(previous), role);
+    await query('DELETE FROM sessions WHERE expires_at <= ?', now);
+    if (db.hosted) await query('DELETE FROM cu_login_limits WHERE expires_at <= ?', now);
+    await query('INSERT INTO sessions VALUES (?, ?, ?)', digest(token), role, now + sessionLifetime[role]);
     res.cookie(sessionCookie[role], token, { ...cookieOptions, maxAge: sessionLifetime[role] }).json({ ok: true });
   });
 
-  api.post('/logout/:role', roleParam, (req, res) => {
+  api.post('/logout/:role', roleParam, async (req, res) => {
     const token = tokenFor(req, req.params.role);
-    if (token) revoke.run(digest(token), req.params.role);
+    if (token) await query('DELETE FROM sessions WHERE token_hash = ? AND role = ?', digest(token), req.params.role);
     res.clearCookie(sessionCookie[req.params.role], cookieOptions).json({ ok: true });
   });
 
-  api.get('/books', requireRole('library'), (_req, res) => res.json([...listBooks(), ...starterBooks]));
-  api.get('/admin/books', requireRole('admin'), (_req, res) => res.json({ books: listBooks(), storageReady: Boolean(storage) }));
-  api.post('/admin/books', requireRole('admin'), (req, res) => {
+  api.get('/books', requireRole('library'), async (_req, res) => res.json([...await listBooks(), ...starterBooks]));
+  api.get('/admin/books', requireRole('admin'), async (_req, res) => {
+    res.json({
+      books: await listBooks(),
+      storageReady: Boolean(storage),
+      uploadPartBytes: db.hosted ? pdfPartBytes : null,
+      maxPdfBytes,
+    });
+  });
+  api.post('/admin/books', requireRole('admin'), async (req, res) => {
     const title = field(req.body?.title, 120);
     const author = field(req.body?.author, 100);
     const subject = field(req.body?.subject, 60);
@@ -174,7 +173,7 @@ export async function createApp({ storage = createStorage() } = {}) {
       return res.status(400).json({ error: 'Enter a title, subject, semester, and cover colour.' });
     }
     const id = randomUUID();
-    insertBook.run(id, title, author, subject, semester, description, color, Date.now());
+    await query('INSERT INTO books VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, title, author, subject, semester, description, color, Date.now());
     res.status(201).json({ id, title, author, subject, semester, description, color, chapters: [] });
   });
 
@@ -190,14 +189,15 @@ export async function createApp({ storage = createStorage() } = {}) {
     storage: multer.memoryStorage(), limits: { fileSize: maxPdfBytes, files: 1, fields: 1, fieldSize: 1024 },
   }).single('pdf');
 
-  api.post('/admin/books/:id/chapters', requireRole('admin'), (req, res, next) => {
+  async function requireBookForUpload(req, res, next) {
     if (!storage) return res.status(503).json({ error: 'R2 storage needs to be configured before uploading.' });
-    if (!bookById.get(req.params.id)) return res.status(404).json({ error: 'Book not found.' });
+    const [book] = await query('SELECT id FROM books WHERE id = ?', req.params.id);
+    if (!book) return res.status(404).json({ error: 'Book not found.' });
     next();
-  }, transferSlot, receivePdf, async (req, res) => {
-    const title = field(req.body?.title, 120);
-    const pdf = req.file?.buffer;
-    if (!title || !pdf || !pdf.subarray(0, 9).toString('ascii').match(/^%PDF-\d\.\d[\r\n]/) ||
+  }
+
+  async function saveChapter(req, res, title, pdf) {
+    if (!title || !pdf || pdf.length > maxPdfBytes || !pdf.subarray(0, 9).toString('ascii').match(/^%PDF-\d\.\d[\r\n]/) ||
         !/%%EOF\s*$/.test(pdf.subarray(-1024).toString('latin1'))) {
       return res.status(400).json({ error: 'Enter a chapter title and upload a valid PDF.' });
     }
@@ -205,14 +205,72 @@ export async function createApp({ storage = createStorage() } = {}) {
     let key;
     try {
       key = await storage.put(id, pdf);
-      insertChapter.run(id, req.params.id, title, key, Date.now());
+      await query('INSERT INTO chapters VALUES (?, ?, ?, ?, ?)', id, req.params.id, title, key, Date.now());
     } catch (error) {
       if (key) await storage.remove(key).catch(() => console.error('Could not roll back an R2 upload.'));
       console.error('Chapter upload failed', { name: error.name, status: error.$metadata?.httpStatusCode });
       return res.status(502).json({ error: 'The chapter could not be saved. The PDF is still on your device.' });
     }
     res.status(201).json({ id, title });
+    return true;
+  }
+
+  api.post('/admin/books/:id/chapters', requireRole('admin'), requireBookForUpload, transferSlot, receivePdf, (req, res) => {
+    return saveChapter(req, res, field(req.body?.title, 120), req.file?.buffer);
   });
+
+  if (db.hosted) {
+    const partsLimit = Math.ceil(maxPdfBytes / pdfPartBytes);
+    const uploadPath = '/admin/books/:id/uploads/:upload';
+    const uploadExpiry = 20 * 60 * 1000;
+    const receivePart = express.raw({ type: 'application/octet-stream', limit: pdfPartBytes });
+
+    function identifyUpload(req, res, next) {
+      if (!/^[a-f0-9-]{36}$/.test(req.params.upload)) return res.status(400).json({ error: 'Invalid upload ID.' });
+      const owner = digest(tokenFor(req, 'admin'));
+      req.upload = { id: req.params.upload, owner, book: req.params.id };
+      next();
+    }
+
+    function partLabel(upload, part) {
+      return `staged:${upload.owner}:${upload.book}:${upload.id}:${part}`;
+    }
+
+    api.put(`${uploadPath}/:part`, requireRole('admin'), requireBookForUpload, identifyUpload, transferSlot, receivePart, async (req, res) => {
+      const part = Number(req.params.part);
+      if (!Number.isInteger(part) || part < 0 || part >= partsLimit || !Buffer.isBuffer(req.body) || !req.body.length) {
+        return res.status(400).json({ error: 'Invalid PDF part.' });
+      }
+      const { id, owner, book } = req.upload;
+      const now = Date.now();
+      const payload = storage.encrypt(partLabel(req.upload, part), req.body);
+      if (part === 0) await query('DELETE FROM cu_upload_parts WHERE expires_at <= ?', now);
+      const written = await query(`INSERT INTO cu_upload_parts VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (upload_id, part) DO UPDATE SET payload = excluded.payload, expires_at = excluded.expires_at
+        WHERE cu_upload_parts.owner = excluded.owner AND cu_upload_parts.book_id = excluded.book_id
+        RETURNING part`, id, part, owner, book, payload, now + uploadExpiry);
+      if (!written.length) return res.status(409).json({ error: 'That upload ID is already in use.' });
+      res.json({ ok: true });
+    });
+
+    api.post(uploadPath, requireRole('admin'), requireBookForUpload, identifyUpload, transferSlot, async (req, res) => {
+      const title = field(req.body?.title, 120);
+      const total = req.body?.parts;
+      if (!title || !Number.isInteger(total) || total < 1 || total > partsLimit) {
+        return res.status(400).json({ error: 'Invalid chapter title or PDF part count.' });
+      }
+      const { id, owner, book } = req.upload;
+      const parts = await query(`DELETE FROM cu_upload_parts
+        WHERE upload_id = ? AND owner = ? AND book_id = ? AND expires_at > ?
+        RETURNING part, payload`, id, owner, book, Date.now());
+      parts.sort((a, b) => a.part - b.part);
+      if (parts.length !== total || parts.some((row, index) => row.part !== index)) {
+        return res.status(409).json({ error: 'The upload was incomplete. Please upload the PDF again.' });
+      }
+      const pdf = Buffer.concat(parts.map(row => storage.decrypt(partLabel(req.upload, row.part), row.payload)));
+      return saveChapter(req, res, title, pdf);
+    });
+  }
 
   api.get('/chapters/:id', requireRole('library'), transferSlot, async (req, res) => {
     const guide = starterChapter(req.params.id);
@@ -220,13 +278,16 @@ export async function createApp({ storage = createStorage() } = {}) {
       downloadHeaders(res, guide.title);
       return guide.writeTo(res);
     }
-    const chapter = chapterById.get(req.params.id);
+    const [chapter] = await query('SELECT title, object_key FROM chapters WHERE id = ?', req.params.id);
     if (!chapter) return res.status(404).json({ error: 'Chapter not found.' });
     try {
       if (!storage) throw new Error('Storage is unconfigured.');
       const pdf = await storage.get(chapter.object_key);
       downloadHeaders(res, chapter.title);
-      res.send(pdf);
+      res.flushHeaders();
+      Readable.from((function* chunks() {
+        for (let offset = 0; offset < pdf.length; offset += 64 * 1024) yield pdf.subarray(offset, offset + 64 * 1024);
+      })()).pipe(res);
     } catch (error) {
       console.error('Chapter download failed', { name: error.name, status: error.$metadata?.httpStatusCode });
       res.status(502).json({ error: 'The PDF is temporarily unavailable.' });
@@ -256,7 +317,7 @@ export async function createApp({ storage = createStorage() } = {}) {
     res.status(status).json({ error: status === 500 ? 'Something went wrong. Try again.' : 'Invalid request.' });
   });
 
-  return { app, close: () => db.close() };
+  return { app, close: db.close };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

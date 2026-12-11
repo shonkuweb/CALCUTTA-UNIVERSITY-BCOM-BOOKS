@@ -61,3 +61,21 @@ These commands target only the library project. They preserve the catalog volume
 ### Tests
 
 Run `npm test` for the API integration test, including a chapter round trip through the actual encryption adapter with an in-memory S3 substitute. Run `npm run test:browser` after building to test the student and admin workflows in Chromium. Install Playwright's browser with `npx playwright install chromium` or set `CU_TEST_CHROMIUM` to a compatible Chromium executable. The tests do not use live R2 credentials.
+
+## Deploy on Vercel
+
+Import this GitHub repository as a Vite project. The included [Vercel configuration](vercel.json)
+serves the student and admin screens and routes API calls to a Node 24 function.
+
+1. Connect a managed Postgres database, such as Neon from the Vercel Marketplace. Use its **pooled** connection URL in `DATABASE_URL` (or `POSTGRES_URL`). Use a dedicated database or schema for this library. The app creates its tables when the API first starts. The bundled starter guides appear automatically. An existing VPS SQLite catalog requires a separate data migration.
+2. In the project's **Environment Variables**, set `LIBRARY_PASSWORD` and `ADMIN_PASSWORD`. Use distinct passwords of at least 12 characters.
+3. To enable chapter uploads, add the five R2 variables described above. Set `R2_OBJECT_PREFIX` if using a separate namespace. Keep credentials and the encryption key out of Git. Keep a secure backup of the catalog and encryption key.
+4. Deploy and check `/api/health`. Verify both password gates, open a starter chapter, and test an uploaded PDF from the admin panel. Preserve any Vercel Deployment Protection needed for preview branches.
+
+The browser sends hosted uploads in 4 MiB pieces within Vercel's request limit.
+The API temporarily stages encrypted pieces in Postgres and saves the assembled PDF
+as an encrypted object in R2. Downloads are streamed after the server authenticates
+the session and verifies the ciphertext. The chapter limit remains 24 MiB.
+
+For an integration check of the hosted upload path, set `CU_TEST_POSTGRES_URL` to a
+disposable Postgres database and run `npm test`. The test creates and drops an isolated schema.

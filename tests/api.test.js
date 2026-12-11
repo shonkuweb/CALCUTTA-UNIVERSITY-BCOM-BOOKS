@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import postgres from 'postgres';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,7 +17,22 @@ test('roles protect the catalog and PDF bytes, and admin uploads pass through en
     LIBRARY_PASSWORD: 'test-library-password-only', ADMIN_PASSWORD: 'test-admin-password-only',
     R2_ACCOUNT_ID: '0'.repeat(32), R2_ACCESS_KEY_ID: 'placeholder',
     R2_SECRET_ACCESS_KEY: 'placeholder', R2_BUCKET_NAME: 'test', R2_ENCRYPTION_KEY: '1'.repeat(64),
+    R2_OBJECT_PREFIX: 'cu-bcom-library/v1/',
   });
+  const testUrl = process.env.CU_TEST_POSTGRES_URL;
+  let databaseUrl = '';
+  if (testUrl) {
+    const sql = postgres(testUrl, { onnotice() {} });
+    const schema = `cu_test_${randomUUID().replaceAll('-', '')}`;
+    await sql`CREATE SCHEMA ${sql(schema)}`;
+    const scoped = new URL(testUrl);
+    scoped.searchParams.set('options', `-c search_path=${schema}`);
+    databaseUrl = scoped.href;
+    t.after(async () => {
+      await sql`DROP SCHEMA ${sql(schema)} CASCADE`;
+      await sql.end();
+    });
+  }
   const objects = new Map();
   const client = {
     async send(command) {
@@ -28,11 +45,11 @@ test('roles protect the catalog and PDF bytes, and admin uploads pass through en
       }
     },
   };
-  const { app, close } = await createApp({ storage: createStorage({ client }) });
+  const { app, close } = await createApp({ storage: createStorage({ client }), databaseUrl });
   const server = app.listen(0, '127.0.0.1');
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
-    close();
+    await close();
     await rm(data, { recursive: true, force: true });
   });
   await once(server, 'listening');
@@ -96,6 +113,27 @@ test('roles protect the catalog and PDF bytes, and admin uploads pass through en
   assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), pdf);
   const catalog = await (await get('/books', libraryCookie)).json();
   assert.deepEqual(catalog.find(record => record.id === book.id).chapters, [{ id, title: 'Revision chapter' }]);
+  if (testUrl) {
+    const { maxPdfBytes, uploadPartBytes } = await (await get('/admin/books', adminCookie)).json();
+    const bigPdf = Buffer.concat([pdf.subarray(0, -6), Buffer.alloc(5 * 1024 * 1024, 10), pdf.subarray(-6)]);
+    assert.ok(bigPdf.length > uploadPartBytes && bigPdf.length <= maxPdfBytes);
+    const path = `/admin/books/${book.id}/uploads/${randomUUID()}`;
+    const headers = { cookie: adminCookie, 'Content-Type': 'application/octet-stream', 'X-CU-Request': '1' };
+    const put = (index, body, cookie = adminCookie) => fetch(base + `${path}/${index}`, {
+      method: 'PUT', body, headers: { ...headers, cookie },
+    });
+    assert.equal((await put(0, bigPdf.subarray(0, uploadPartBytes), libraryCookie)).status, 401);
+    assert.equal((await put(0, bigPdf.subarray(0, uploadPartBytes))).status, 200);
+    assert.equal((await put(1, bigPdf.subarray(uploadPartBytes))).status, 200);
+    const finished = await post(path, { title: 'Large chapter', parts: 2 }, adminCookie);
+    assert.equal(finished.status, 201);
+    const chapter = await finished.json();
+    assert.equal((await post(path, { title: 'Large chapter', parts: 2 }, adminCookie)).status, 409);
+    const bigDownload = await get(`/chapters/${chapter.id}`, libraryCookie);
+    assert.equal(bigDownload.status, 200);
+    assert.deepEqual(Buffer.from(await bigDownload.arrayBuffer()), bigPdf);
+  }
+
   assert.equal((await post('/logout/library', {}, libraryCookie)).status, 200);
   assert.equal((await get(`/chapters/${id}`, libraryCookie)).status, 401);
 });

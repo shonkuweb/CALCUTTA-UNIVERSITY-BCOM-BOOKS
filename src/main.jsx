@@ -15,7 +15,9 @@ const isAdmin = location.pathname === '/admin';
 async function request(path, { body, method = 'GET' } = {}) {
   const headers = {};
   if (method !== 'GET') headers['X-CU-Request'] = '1';
-  if (body && !(body instanceof FormData)) {
+  if (body instanceof Blob) {
+    headers['Content-Type'] = 'application/octet-stream';
+  } else if (body && !(body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
@@ -209,6 +211,20 @@ function Library() {
   </main>;
 }
 
+async function uploadChapter(bookId, data, { uploadPartBytes: partBytes, maxPdfBytes }) {
+  if (!partBytes) return request(`/admin/books/${bookId}/chapters`, { method: 'POST', body: data });
+
+  const pdf = data.get('pdf');
+  if (pdf.size > maxPdfBytes) throw new Error('The PDF exceeds 24 MiB.');
+  const parts = Math.ceil(pdf.size / partBytes);
+  if (!parts) throw new Error('Choose a PDF that contains data.');
+  const path = `/admin/books/${bookId}/uploads/${crypto.randomUUID()}`;
+  for (let part = 0; part < parts; part += 1) {
+    await request(`${path}/${part}`, { method: 'PUT', body: pdf.slice(part * partBytes, (part + 1) * partBytes) });
+  }
+  return request(path, { method: 'POST', body: { title: data.get('title'), parts } });
+}
+
 function Admin() {
   const [state, setState] = useState(null);
   const [selected, setSelected] = useState('');
@@ -235,7 +251,7 @@ function Admin() {
         setSelected(book.id);
         setMessage('Book added to the shelf.');
       } else {
-        const chapter = await request(`/admin/books/${selected}/chapters`, { method: 'POST', body: data });
+        const chapter = await uploadChapter(selected, data, state);
         setState(previous => ({ ...previous, books: previous.books.map(book => book.id === selected
           ? { ...book, chapters: [...book.chapters, chapter] } : book) }));
         setMessage('Chapter uploaded to R2 and available in the library.');
