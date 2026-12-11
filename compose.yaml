@@ -1,0 +1,25 @@
+name: cu-bcom-library
+services:
+  library:
+    build: .
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATA_DIR: /app/data
+      COOKIE_SECURE: "true"
+      TRUST_SINGLE_PROXY: "true"
+    ports:
+      - "127.0.0.1:${CU_HOST_PORT:-43172}:3000"
+    volumes:
+      - catalog:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 4s
+      retries: 4
+      start_period: 10s
+volumes:
+  catalog:
